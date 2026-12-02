@@ -47,6 +47,8 @@ Gemini được ưu tiên. Nếu không cấu hình hoặc Gemini gặp lỗi, �
 5. Start command: `gunicorn app:app`
 6. Render sẽ cung cấp URL truy cập.
 
+Render lấy phiên bản Python từ `.python-version`; repository này ghim Python `3.11.9` để tương thích dependencies. `runtime.txt` chỉ được giữ cho nền tảng cần định dạng đó. Nếu service có biến môi trường `PYTHON_VERSION`, biến này ưu tiên hơn `.python-version` và cần đổi về `3.11.9`.
+
 ## Làm web trên GitHub
 Hiện tại, repo chưa có remote GitHub. Để hoàn tất:
 
