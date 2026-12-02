@@ -226,6 +226,15 @@ CACHE_TTL_SECONDS = 900
 GITHUB_MODELS_ENDPOINT = 'https://models.github.ai/inference/chat/completions'
 GITHUB_MODELS_API_VERSION = '2022-11-28'
 GITHUB_MODELS_NAME = os.getenv('GITHUB_MODELS_NAME', 'openai/gpt-4o-mini')
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
+AI_SYSTEM_PROMPT = (
+    'You are a cautious quantitative market analyst. Analyze the provided snapshot only; '
+    'do not invent data or promise returns. Explain uncertainty and limitations. '
+    'Return only a JSON object with title, summary, bullets, indicators, recommendation. '
+    'Each indicator must have name, status (positive, neutral, or negative), and analysis. '
+    'Recommendation must have action (BUY, SELL, or HOLD), confidence (0-100), reason, '
+    'and disclaimer. This is informational analysis, not personalized investment advice.'
+)
 
 
 def patch_vnstock_visual_modules():
@@ -677,6 +686,71 @@ def get_github_models_token():
     return os.getenv('GITHUB_MODELS_TOKEN') or os.getenv('GITHUB_PAT')
 
 
+def validate_ai_analysis(content, fallback, provider, model):
+    parsed = json.loads(content)
+    if not isinstance(parsed, dict):
+        raise ValueError('AI response must be a JSON object.')
+
+    for key in ('title', 'summary'):
+        if not isinstance(parsed.get(key), str) or not parsed[key].strip():
+            raise ValueError(f'AI response has an invalid {key}.')
+
+    bullets = parsed.get('bullets')
+    if not isinstance(bullets, list) or not all(isinstance(item, str) for item in bullets):
+        raise ValueError('AI response has invalid bullets.')
+
+    indicators = parsed.get('indicators')
+    if not isinstance(indicators, list):
+        raise ValueError('AI response has invalid indicators.')
+    validated_indicators = []
+    for indicator in indicators:
+        if not isinstance(indicator, dict):
+            raise ValueError('AI response has an invalid indicator.')
+        name = indicator.get('name')
+        status = indicator.get('status')
+        analysis = indicator.get('analysis')
+        if not all(isinstance(value, str) and value.strip() for value in (name, status, analysis)):
+            raise ValueError('AI response has an invalid indicator.')
+        if status not in ('positive', 'neutral', 'negative'):
+            raise ValueError('AI response has an unsupported indicator status.')
+        validated_indicators.append({
+            'name': name.strip(),
+            'status': status,
+            'analysis': analysis.strip(),
+        })
+
+    recommendation = parsed.get('recommendation')
+    if not isinstance(recommendation, dict):
+        raise ValueError('AI response has an invalid recommendation.')
+    action = recommendation.get('action')
+    confidence = recommendation.get('confidence')
+    reason = recommendation.get('reason')
+    disclaimer = recommendation.get('disclaimer')
+    if action not in ('BUY', 'SELL', 'HOLD'):
+        raise ValueError('AI response has an unsupported recommendation action.')
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 100:
+        raise ValueError('AI response has an invalid recommendation confidence.')
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError('AI response has an invalid recommendation reason.')
+    if not isinstance(disclaimer, str) or not disclaimer.strip():
+        disclaimer = fallback['recommendation']['disclaimer']
+
+    return {
+        'title': parsed['title'].strip(),
+        'summary': parsed['summary'].strip(),
+        'bullets': [item.strip() for item in bullets if item.strip()],
+        'indicators': validated_indicators,
+        'recommendation': {
+            'action': action,
+            'confidence': confidence,
+            'reason': reason.strip(),
+            'disclaimer': disclaimer.strip(),
+        },
+        'provider': provider,
+        'model': model,
+    }
+
+
 def build_indicator_prompt(snapshot):
     return json.dumps({
         'ticker': snapshot['ticker'],
@@ -700,29 +774,37 @@ def build_indicator_prompt(snapshot):
     }, ensure_ascii=False)
 
 
-def build_ai_analysis(snapshot):
-    token = get_github_models_token()
-    fallback = build_fallback_ai_analysis(snapshot)
-    if not token:
-        return fallback
+def generate_gemini_analysis(snapshot, fallback):
+    from google import genai
+    from google.genai import types
 
-    system_prompt = (
-        'You are a cautious quantitative market analyst. '
-        'Analyze each indicator separately, then return a concise JSON object only. '
-        'Never promise profit. Recommendation action must be one of BUY, SELL, HOLD.'
-    )
+    model = os.getenv('GEMINI_MODEL') or GEMINI_MODEL
+    client_options = types.HttpOptions(api_version='v1', timeout=15000)
+    with genai.Client(api_key=os.environ['GEMINI_API_KEY'], http_options=client_options) as client:
+        response = client.models.generate_content(
+            model=model,
+            contents=build_indicator_prompt(snapshot),
+            config=types.GenerateContentConfig(
+                system_instruction=AI_SYSTEM_PROMPT,
+                temperature=0.2,
+                response_mime_type='application/json',
+            ),
+        )
+    if not response.text:
+        raise ValueError('Gemini returned an empty response.')
+    return validate_ai_analysis(response.text, fallback, 'Gemini', model)
+
+
+def generate_github_models_analysis(snapshot, fallback, token):
     user_prompt = (
-        'Analyze the following market snapshot. '
-        'Return JSON with keys: title, summary, bullets, indicators, recommendation. '
-        'indicators must be an array of objects with keys name, status, analysis. '
-        'recommendation must include action, confidence, reason, disclaimer. '
-        'Keep text concise and practical.\n\n'
+        'Analyze this quantitative market snapshot and return the JSON object described in '
+        'the system instructions. Keep the analysis concise and practical.\n\n'
         f'{build_indicator_prompt(snapshot)}'
     )
     payload = {
         'model': GITHUB_MODELS_NAME,
         'messages': [
-            {'role': 'system', 'content': system_prompt},
+            {'role': 'system', 'content': AI_SYSTEM_PROMPT},
             {'role': 'user', 'content': user_prompt},
         ],
         'temperature': 0.2,
@@ -745,17 +827,31 @@ def build_ai_analysis(snapshot):
         with urllib.request.urlopen(request, timeout=15) as response:
             body = json.loads(response.read().decode('utf-8'))
         content = body['choices'][0]['message']['content']
-        parsed = json.loads(content)
-        parsed.setdefault('title', fallback['title'])
-        parsed.setdefault('summary', fallback['summary'])
-        parsed.setdefault('bullets', fallback['bullets'])
-        parsed.setdefault('indicators', fallback['indicators'])
-        parsed.setdefault('recommendation', fallback['recommendation'])
-        return parsed
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
-        logger.warning('GitHub Models analysis failed: %s', exc)
-        fallback['bullets'] = [f'GitHub Models API fallback: {exc}'] + fallback['bullets'][:2]
-        return fallback
+        return validate_ai_analysis(content, fallback, 'GitHub Models', GITHUB_MODELS_NAME)
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f'GitHub Models request failed: {exc}') from exc
+
+
+def build_ai_analysis(snapshot):
+    fallback = build_fallback_ai_analysis(snapshot)
+    gemini_key = os.getenv('GEMINI_API_KEY')
+    github_token = get_github_models_token()
+
+    if gemini_key:
+        try:
+            return generate_gemini_analysis(snapshot, fallback)
+        except Exception as exc:
+            logger.warning('Gemini analysis failed (%s): %s', type(exc).__name__, exc)
+
+    if github_token:
+        try:
+            return generate_github_models_analysis(snapshot, fallback, github_token)
+        except Exception as exc:
+            logger.warning('GitHub Models analysis failed (%s): %s', type(exc).__name__, exc)
+
+    fallback['provider'] = 'Rule-based'
+    fallback['model'] = None
+    return fallback
 
 
 @app.route('/')
@@ -788,7 +884,7 @@ def analyze():
             f'Candle count: {len(df)}\n'
             f'Latest signal: {snapshot["signal"]}\n'
             f'POC/VAH/VAL: {snapshot["poc"]} / {snapshot["vah"]} / {snapshot["val"]}\n'
-            f'Model mode: lightweight heuristic'
+            f'AI provider: {ai_analysis["provider"]} ({ai_analysis["model"] or "rules"})'
         )
         return jsonify({
             'success': True,

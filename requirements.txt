@@ -6,3 +6,4 @@ scipy
 plotly
 vnstock
 gunicorn
+google-genai==3.6.1

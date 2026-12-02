@@ -16,6 +16,26 @@ python app.py
 ```
 Mở `http://localhost:5000` trong trình duyệt.
 
+## Cấu hình AI Gemini
+
+Tạo API key trong [Google AI Studio](https://aistudio.google.com/apikey), sau đó đặt biến môi trường `GEMINI_API_KEY`. Model mặc định là `gemini-2.5-flash`; có thể đổi bằng `GEMINI_MODEL`.
+
+PowerShell:
+```powershell
+$env:GEMINI_API_KEY = "your-api-key"
+$env:GEMINI_MODEL = "gemini-2.5-flash"
+python app.py
+```
+
+Bash:
+```bash
+export GEMINI_API_KEY="your-api-key"
+export GEMINI_MODEL="gemini-2.5-flash"
+python app.py
+```
+
+Gemini được ưu tiên. Nếu không cấu hình hoặc Gemini gặp lỗi, ứng dụng thử GitHub Models qua `GITHUB_MODELS_TOKEN` (hoặc `GITHUB_PAT`); nếu provider này cũng không khả dụng, ứng dụng dùng phân tích rule-based. Có thể tham khảo [.env.example](./.env.example) khi cấu hình biến môi trường trên nền tảng deploy. Không commit API key vào Git.
+
 ## Triển khai lên Web
 Ứng dụng đã sẵn sàng cho deployment trên Render, Railway hoặc Heroku.
 
@@ -43,4 +63,4 @@ Sau đó kết nối repository với Render hoặc Railway để có website tr
 
 ## Lưu ý
 - Dữ liệu thực tế phụ thuộc vào API `vnstock`.
-- Nếu muốn bảo mật, hãy thêm `.env` và cấu hình token riêng.
+- Phần phân tích AI chỉ mang tính thông tin, không phải khuyến nghị đầu tư cá nhân.
