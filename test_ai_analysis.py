@@ -1,10 +1,13 @@
 import json
 import os
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import app
+import pandas as pd
 
 
 VALID_ANALYSIS = {
@@ -142,6 +145,71 @@ class AiAnalysisTests(unittest.TestCase):
         self.assertEqual(result['provider'], 'GitHub Models')
         self.assertEqual(result['model'], app.GITHUB_MODELS_NAME)
         urlopen.assert_called_once()
+
+
+class VnstockIntegrationTests(unittest.TestCase):
+    @patch.dict(os.environ, {'VNSTOCK_SOURCE': 'ssi'})
+    @patch('app.load_cached_frame', return_value=None)
+    @patch('app.save_cached_frame')
+    def test_fetch_stock_data_uses_v6_market_equity_ohlcv(self, save_cache, load_cache):
+        source_data = pd.DataFrame({
+            'time': ['2026-12-01'],
+            'open': [10.0],
+            'high': [11.0],
+            'low': [9.5],
+            'close': [10.5],
+            'volume': [1000],
+        })
+        market = MagicMock()
+        market.equity.return_value.ohlcv.return_value = source_data
+        fake_vnstock = types.ModuleType('vnstock')
+        fake_vnstock.Market = MagicMock(return_value=market)
+
+        with patch.dict(sys.modules, {'vnstock': fake_vnstock}):
+            result = app.fetch_stock_data('HPG', '2026-12-01', '2026-12-02', '1D')
+
+        self.assertEqual(result.iloc[0]['Close'], 10.5)
+        fake_vnstock.Market.assert_called_once_with('ssi')
+        market.equity.assert_called_once_with('HPG')
+        market.equity.return_value.ohlcv.assert_called_once_with(
+            start='2026-12-01',
+            end='2026-12-02',
+            interval='1D',
+            compat='v5',
+        )
+        load_cache.assert_called_once_with('HPG', '2026-12-01', '2026-12-02', '1D', 'ssi')
+        save_cache.assert_called_once()
+
+    @patch.dict(os.environ, {'VNSTOCK_SOURCE': 'fhsc'})
+    @patch('app.load_cached_frame', return_value=None)
+    @patch('app.save_cached_frame')
+    def test_fetch_vnindex_data_uses_v6_market_index_ohlcv(self, save_cache, load_cache):
+        source_data = pd.DataFrame({
+            'time': ['2026-12-01'],
+            'open': [1300.0],
+            'high': [1310.0],
+            'low': [1295.0],
+            'close': [1305.0],
+            'volume': [1000000],
+        })
+        market = MagicMock()
+        market.index.return_value.ohlcv.return_value = source_data
+        fake_vnstock = types.ModuleType('vnstock')
+        fake_vnstock.Market = MagicMock(return_value=market)
+
+        with patch.dict(sys.modules, {'vnstock': fake_vnstock}):
+            result = app.fetch_vnindex_data('2026-12-01', '2026-12-02', '1D')
+
+        self.assertEqual(result.iloc[0]['Close'], 1305.0)
+        fake_vnstock.Market.assert_called_once_with('fhsc')
+        market.index.assert_called_once_with('VNINDEX')
+        load_cache.assert_called_once_with('VNINDEX', '2026-12-01', '2026-12-02', '1D', 'fhsc')
+        save_cache.assert_called_once()
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_requires_an_explicit_vnstock_source(self):
+        with self.assertRaisesRegex(ValueError, 'VNSTOCK_SOURCE'):
+            app.get_vnstock_source()
 
 
 if __name__ == '__main__':

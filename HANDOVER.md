@@ -13,7 +13,8 @@ Dự án này là một hệ thống phân tích kỹ thuật định lượng (
     - `CalculusLinearAlgebra`: Tính toán Vận tốc (Velocity) và Gia tốc (Acceleration) của giá.
     - `AnomalyDetector`: Thuật toán phát hiện "Real Nuke" (Sập thật), "Fake Nuke" (Bẫy gấu) và "Bullish Reversal" (Hồi phục).
     - `MachineLearningPredictor`: Sử dụng Random Forest để dự đoán xác suất tăng/giảm và giá trị kỳ vọng (EV).
-- **Data Source**: Tích hợp thư viện `vnstock` để lấy dữ liệu thời gian thực từ KBS và VCI.
+- **Data Source**: Dùng `vnstock` thế hệ 6 qua kho phát hành chính thức; cấu hình `VNSTOCK_SOURCE` cùng API key của nguồn (`DNSE`, `FHSC`, `SSI` hoặc `TCBS`) trong môi trường deploy. Các nguồn cũ KBS/VCI không còn được tự động chọn.
+- **AI Analysis**: Gemini (`GEMINI_API_KEY`, mặc định `gemini-2.5-flash`) được ưu tiên, tiếp theo GitHub Models, rồi rule-based.
 
 ### 2. Giao diện Front-end (`templates/index.html`)
 - **Aesthetic**: Thiết kế giao diện Dark Mode hiện đại (Premium UI), tương thích với Mobile.
@@ -25,8 +26,9 @@ Dự án này là một hệ thống phân tích kỹ thuật định lượng (
 - **Interactivity**: Chế độ chuyển đổi nhanh giữa STOCK và VN-INDEX, tùy chỉnh khung thời gian (1D, 1H, 15m).
 
 ### 3. Cấu hình hệ thống
-- `requirements.txt`: Đã liệt kê đầy đủ các thư viện cần thiết.
-- `Procfile` & `runtime.txt`: Sẵn sàng để deploy lên Heroku, Render hoặc Railway.
+- `requirements.txt`: Cài `vnstock`/`vnstock-oapi` từ kho chính thức Vnstock cùng các dependency web/AI.
+- `.python-version`: Ghim Python `3.11.9` cho Render; `runtime.txt` giữ định dạng dùng cho nền tảng khác.
+- `.env.example`: Mẫu tên biến cấu hình; không điền hoặc commit API key thật.
 
 ---
 

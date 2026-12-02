@@ -6,9 +6,7 @@ import json
 import logging
 import os
 import pickle
-import types
 import time
-import sys
 import urllib.error
 import urllib.request
 
@@ -227,6 +225,7 @@ GITHUB_MODELS_ENDPOINT = 'https://models.github.ai/inference/chat/completions'
 GITHUB_MODELS_API_VERSION = '2022-11-28'
 GITHUB_MODELS_NAME = os.getenv('GITHUB_MODELS_NAME', 'openai/gpt-4o-mini')
 GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
+SUPPORTED_VNSTOCK_SOURCES = {'dnse', 'fhsc', 'ssi', 'tcbs'}
 AI_SYSTEM_PROMPT = (
     'You are a cautious quantitative market analyst. Analyze the provided snapshot only; '
     'do not invent data or promise returns. Explain uncertainty and limitations. '
@@ -237,23 +236,17 @@ AI_SYSTEM_PROMPT = (
 )
 
 
-def patch_vnstock_visual_modules():
-    if 'vnstock.common.viz' not in sys.modules:
-        dummy_viz = types.ModuleType('vnstock.common.viz')
-
-        class DummyChart:
-            def __init__(self, *args, **kwargs):
-                self.args = args
-                self.kwargs = kwargs
-
-        dummy_viz.Chart = DummyChart
-        sys.modules['vnstock.common.viz'] = dummy_viz
-
-    if 'vnstock_ezchart' not in sys.modules:
-        sys.modules['vnstock_ezchart'] = types.ModuleType('vnstock_ezchart')
-
-    if 'vnstock_chart' not in sys.modules:
-        sys.modules['vnstock_chart'] = types.ModuleType('vnstock_chart')
+def get_vnstock_source():
+    source = (os.getenv('VNSTOCK_SOURCE') or '').strip().lower()
+    if not source:
+        raise ValueError(
+            'Chưa cấu hình VNSTOCK_SOURCE. Chọn một nguồn hỗ trợ: dnse, fhsc, ssi hoặc tcbs; '
+            'xem README để biết các biến API key cần đặt trên Render.'
+        )
+    if source not in SUPPORTED_VNSTOCK_SOURCES:
+        supported = ', '.join(sorted(SUPPORTED_VNSTOCK_SOURCES))
+        raise ValueError(f'VNSTOCK_SOURCE không hợp lệ: {source}. Nguồn hỗ trợ: {supported}.')
+    return source
 
 
 def ensure_cache_dir():
@@ -308,9 +301,25 @@ def optimize_dataframe(df, interval):
 
 
 def normalize_quote_frame(df, interval):
-    df['time'] = pd.to_datetime(df['time'])
-    df.set_index('time', inplace=True)
-    df.columns = df.columns.str.capitalize()
+    if df is None or df.empty:
+        raise ValueError('Nguồn dữ liệu trả về OHLCV rỗng.')
+    df = df.copy()
+    df.columns = [str(column).capitalize() for column in df.columns]
+    required_columns = {'Open', 'High', 'Low', 'Close', 'Volume'}
+    missing_columns = required_columns.difference(df.columns)
+    if missing_columns:
+        missing = ', '.join(sorted(missing_columns))
+        raise ValueError(f'Dữ liệu OHLCV thiếu cột bắt buộc: {missing}.')
+
+    if 'Time' in df.columns:
+        time_index = pd.to_datetime(df.pop('Time'), errors='coerce')
+    elif isinstance(df.index, pd.DatetimeIndex):
+        time_index = pd.to_datetime(df.index, errors='coerce')
+    else:
+        raise ValueError('Dữ liệu OHLCV không có cột time hoặc DatetimeIndex.')
+
+    df.index = pd.DatetimeIndex(time_index, name='time')
+    df = df[~df.index.isna()]
     df = df.dropna(subset=['Open', 'High', 'Low', 'Close', 'Volume'])
     df = df[df.index.dayofweek < 5]
     df['Open'] = pd.to_numeric(df['Open'], errors='coerce')
@@ -323,58 +332,49 @@ def normalize_quote_frame(df, interval):
     return optimize_dataframe(df.sort_index(), interval)
 
 
+def fetch_market_data(symbol, start_date, end_date, interval, asset_type):
+    source = get_vnstock_source()
+    cached_df = load_cached_frame(symbol, start_date, end_date, interval, source)
+    if cached_df is not None:
+        logger.info('Loaded %s %s from cache (source=%s)', symbol, interval, source)
+        return normalize_quote_frame(cached_df, interval)
+
+    try:
+        from vnstock import Market
+
+        market = Market(source)
+        instrument = market.index(symbol) if asset_type == 'index' else market.equity(symbol)
+        df = instrument.ohlcv(
+            start=start_date,
+            end=end_date,
+            interval=interval,
+            compat='v5',
+        )
+        if df is None or df.empty:
+            raise ValueError('empty OHLCV response')
+        save_cached_frame(df, symbol, start_date, end_date, interval, source)
+        logger.info('Fetched %s %s from vnstock Market source=%s rows=%s', symbol, interval, source, len(df))
+        return normalize_quote_frame(df, interval)
+    except Exception as exc:
+        logger.warning(
+            'vnstock Market fetch failed for %s source=%s interval=%s: %s',
+            symbol,
+            source,
+            interval,
+            exc,
+        )
+        raise ValueError(
+            f'Không thể tải dữ liệu {symbol} từ nguồn {source}. Kiểm tra API key/quyền truy cập '
+            f'và nguồn hỗ trợ interval {interval}. Chi tiết: {exc}'
+        ) from exc
+
+
 def fetch_stock_data(ticker, start_date, end_date, interval):
-    patch_vnstock_visual_modules()
-    from vnstock import Quote
-
-    errors = []
-    for source in ['kbs', 'vci']:
-        cached_df = load_cached_frame(ticker, start_date, end_date, interval, source.lower())
-        if cached_df is not None:
-            logger.info('Loaded %s %s from cache (%s)', ticker, interval, source)
-            return normalize_quote_frame(cached_df.copy(), interval)
-
-        try:
-            quote = Quote(source=source, symbol=ticker, show_log=False)
-            df = quote.history(start=start_date, end=end_date, interval=interval)
-            if df is None or df.empty:
-                raise ValueError('empty dataframe')
-            save_cached_frame(df, ticker, start_date, end_date, interval, source.lower())
-            logger.info('Fetched %s %s from vnstock quote source=%s rows=%s', ticker, interval, source, len(df))
-            return normalize_quote_frame(df, interval)
-        except Exception as exc:
-            logger.warning('vnstock quote fetch failed for %s source=%s interval=%s: %s', ticker, source, interval, exc)
-            errors.append(f'{source}: {exc}')
-            time.sleep(0.6)
-
-    raise ValueError(f'Khong the lay du lieu {ticker}. Sources tried: {" | ".join(errors)}')
+    return fetch_market_data(ticker, start_date, end_date, interval, 'equity')
 
 
 def fetch_vnindex_data(start_date, end_date, interval):
-    patch_vnstock_visual_modules()
-    from vnstock import Quote
-
-    errors = []
-    for source in ['vci', 'kbs']:
-        cached_df = load_cached_frame('VNINDEX', start_date, end_date, interval, source.lower())
-        if cached_df is not None:
-            logger.info('Loaded VNINDEX %s from cache (%s)', interval, source)
-            return normalize_quote_frame(cached_df.copy(), interval)
-
-        try:
-            quote = Quote(source=source, symbol='VNINDEX', show_log=False)
-            df = quote.history(start=start_date, end=end_date, interval=interval)
-            if df is None or df.empty:
-                raise ValueError('empty dataframe')
-            save_cached_frame(df, 'VNINDEX', start_date, end_date, interval, source.lower())
-            logger.info('Fetched VNINDEX %s from vnstock quote source=%s rows=%s', interval, source, len(df))
-            return normalize_quote_frame(df, interval)
-        except Exception as exc:
-            logger.warning('vnstock quote fetch failed for VNINDEX source=%s interval=%s: %s', source, interval, exc)
-            errors.append(f'{source}: {exc}')
-            time.sleep(0.6)
-
-    raise ValueError(f'Khong the lay du lieu VNINDEX. Sources tried: {" | ".join(errors)}')
+    return fetch_market_data('VNINDEX', start_date, end_date, interval, 'index')
 
 
 def run_analysis(df, interval):
